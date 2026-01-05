@@ -888,7 +888,6 @@ class MBIDInputModal extends Modal {
 		
 		this.inputEl = inputContainer.createEl("input", {
 			type: "text",
-			// eslint-disable-next-line obsidianmd/ui/sentence-case
 			placeholder: "MBID or https://musicbrainz.org/release/...",
 			cls: "musicbrainz-mbid-input",
 		});
