@@ -22,6 +22,8 @@ interface MusicBrainzLookupSettings {
 	renameNotes: boolean;
 	newNoteFolder: string;
 	templateFile: string;
+	preferredCountry: string;
+	preferredFormat: string;
 	fieldMappings: FieldMapping[];
 }
 
@@ -31,6 +33,8 @@ const DEFAULT_SETTINGS: MusicBrainzLookupSettings = {
 	renameNotes: false,
 	newNoteFolder: "Albums",
 	templateFile: "",
+	preferredCountry: "XW",
+	preferredFormat: "Digital Media",
 	fieldMappings: [
 		{ mbField: "title", noteProperty: "title", enabled: true },
 		{ mbField: "artist", noteProperty: "artist", enabled: true },
@@ -220,9 +224,13 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 	}
 
 	promptForNewNote() {
-		new MBIDInputModal(this.app, (input) => {
-			void this.createNoteFromMBID(input);
-		}).open();
+		new MBIDInputModal(
+			this.app,
+			this.settings,
+			(input, country, format) => {
+				void this.createNoteFromMBID(input, { country, format });
+			}
+		).open();
 	}
 
 	/**
@@ -259,7 +267,10 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 		return null;
 	}
 
-	async createNoteFromMBID(input: string): Promise<void> {
+	async createNoteFromMBID(
+		input: string,
+		options?: { country?: string; format?: string }
+	): Promise<void> {
 		// Parse MBID from input (supports both IDs and URLs)
 		const mbid = this.parseMBID(input);
 		if (!mbid) {
@@ -271,7 +282,7 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 		// Fetch data first to get title for filename
 		// eslint-disable-next-line obsidianmd/ui/sentence-case
 		new Notice("Fetching data from MusicBrainz...");
-		const data = await this.fetchMusicBrainzData(mbid);
+		const data = await this.fetchMusicBrainzData(mbid, options);
 		if (!data) {
 			// eslint-disable-next-line obsidianmd/ui/sentence-case
 			new Notice("Could not fetch data from MusicBrainz");
@@ -474,12 +485,15 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 		return "ObsidianMusicBrainzLookup/1.0.0 (https://github.com/mcharo/obsidian-musicbrainz-lookup)";
 	}
 
-	async fetchMusicBrainzData(mbid: string): Promise<MBCombinedData | null> {
+	async fetchMusicBrainzData(
+		mbid: string,
+		options?: { country?: string; format?: string }
+	): Promise<MBCombinedData | null> {
 		// First, try to fetch as a release group (preferred for genre data)
 		const releaseGroupData = await this.fetchReleaseGroup(mbid);
 		if (releaseGroupData && !releaseGroupData.error && releaseGroupData.releases?.length) {
 			// Pick the best release from the embedded releases
-			const bestRelease = this.selectBestRelease(releaseGroupData.releases);
+			const bestRelease = this.selectBestRelease(releaseGroupData.releases, options);
 			
 			// Fetch full release details
 			await this.sleep(1100); // Rate limit
@@ -553,12 +567,16 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 	}
 
 	/**
-	 * Select the best release from a list, prioritizing:
-	 * 1. XW (Worldwide) or US area
-	 * 2. Official status
-	 * 3. Has a date
+	 * Select the best release from a list based on user preferences
 	 */
-	selectBestRelease(releases: MBEmbeddedRelease[]): MBEmbeddedRelease {
+	selectBestRelease(
+		releases: MBEmbeddedRelease[],
+		options?: { country?: string; format?: string }
+	): MBEmbeddedRelease {
+		// Options override settings if provided
+		const preferredCountry = options?.country || this.settings.preferredCountry || "XW";
+		const preferredFormat = options?.format || this.settings.preferredFormat || "Digital Media";
+
 		const scored = releases.map((release) => {
 			let score = 0;
 
@@ -573,16 +591,23 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 				areas.push(release.country);
 			}
 
-			// XW (Worldwide) is most preferred, then US
-			if (areas.includes("XW")) {
+			// Preferred country gets highest score
+			if (areas.includes(preferredCountry)) {
 				score += 50;
-			} else if (areas.includes("US")) {
+			} else if (areas.includes("XW")) {
+				// Worldwide is always a good fallback
 				score += 40;
 			}
 
-			// "None" packaging typically means digital
-			if (release.packaging === "None") {
+			// Check format preference
+			// "Digital Media" releases typically have packaging "None"
+			const isDigital = release.packaging === "None";
+			if (preferredFormat === "Digital Media" && isDigital) {
 				score += 30;
+			} else if (preferredFormat !== "Digital Media" && !isDigital) {
+				// For physical formats, we can't determine exact format from embedded release
+				// but at least prefer physical over digital
+				score += 20;
 			}
 
 			// Official releases preferred
@@ -603,7 +628,7 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 		
 		const best = scored[0];
 		if (best) {
-			console.debug(`Selected release: ${best.release.title} (${best.release.country ?? "no country"}, packaging: ${best.release.packaging ?? "unknown"}, score: ${best.score})`);
+			console.debug(`[MusicBrainz Lookup] Selected release: ${best.release.title} (${best.release.country ?? "no country"}, packaging: ${best.release.packaging ?? "unknown"}, score: ${best.score})`);
 			return best.release;
 		}
 		
@@ -861,14 +886,22 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 }
 
 /**
- * Modal for inputting a MusicBrainz ID
+ * Modal for inputting a MusicBrainz ID with optional preferences
  */
 class MBIDInputModal extends Modal {
-	onSubmit: (mbid: string) => void;
+	onSubmit: (mbid: string, country: string, format: string) => void;
+	settings: MusicBrainzLookupSettings;
 	inputEl: HTMLInputElement | null = null;
+	countryEl: HTMLInputElement | null = null;
+	formatEl: HTMLSelectElement | null = null;
 
-	constructor(app: App, onSubmit: (mbid: string) => void) {
+	constructor(
+		app: App,
+		settings: MusicBrainzLookupSettings,
+		onSubmit: (mbid: string, country: string, format: string) => void
+	) {
 		super(app);
+		this.settings = settings;
 		this.onSubmit = onSubmit;
 	}
 
@@ -892,13 +925,41 @@ class MBIDInputModal extends Modal {
 			cls: "musicbrainz-mbid-input",
 		});
 
-		// Handle Enter key
+		// Handle Enter key on main input
 		this.inputEl.addEventListener("keydown", (e) => {
 			if (e.key === "Enter") {
 				e.preventDefault();
 				this.submit();
 			}
 		});
+
+		// Preferences section
+		const prefsContainer = contentEl.createDiv({ cls: "musicbrainz-prefs-container" });
+		
+		// Country preference
+		const countryRow = prefsContainer.createDiv({ cls: "musicbrainz-pref-row" });
+		countryRow.createEl("label", { text: "Country" });
+		this.countryEl = countryRow.createEl("input", {
+			type: "text",
+			placeholder: "XW",
+			cls: "musicbrainz-pref-input",
+		});
+		this.countryEl.value = this.settings.preferredCountry || "XW";
+
+		// Format preference
+		const formatRow = prefsContainer.createDiv({ cls: "musicbrainz-pref-row" });
+		formatRow.createEl("label", { text: "Format" });
+		this.formatEl = formatRow.createEl("select", {
+			cls: "musicbrainz-pref-select dropdown",
+		});
+		
+		const formats = ["Digital Media", "CD", "Vinyl", "Cassette", "Other"];
+		for (const format of formats) {
+			const option = this.formatEl.createEl("option", { value: format, text: format });
+			if (format === (this.settings.preferredFormat || "Digital Media")) {
+				option.selected = true;
+			}
+		}
 
 		const buttonContainer = contentEl.createDiv({ cls: "musicbrainz-button-container" });
 
@@ -917,9 +978,12 @@ class MBIDInputModal extends Modal {
 
 	submit() {
 		const value = this.inputEl?.value.trim();
+		const country = this.countryEl?.value.trim() || "XW";
+		const format = this.formatEl?.value || "Digital Media";
+		
 		if (value) {
 			this.close();
-			this.onSubmit(value);
+			this.onSubmit(value, country, format);
 		} else {
 			// eslint-disable-next-line obsidianmd/ui/sentence-case
 			new Notice("Please enter an MBID or URL");
@@ -995,6 +1059,43 @@ class MusicBrainzLookupSettingTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					})
 			);
+
+		new Setting(containerEl)
+			.setName("Release preferences")
+			.setDesc("When a release group has multiple releases, these preferences determine which one is selected")
+			.setHeading();
+
+		new Setting(containerEl)
+			.setName("Preferred country")
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			.setDesc("ISO country code (e.g., XW for Worldwide, US, GB, DE, JP)")
+			.addText((text) =>
+				text
+					.setPlaceholder("XW")
+					.setValue(this.plugin.settings.preferredCountry)
+					.onChange(async (value) => {
+						this.plugin.settings.preferredCountry = value.toUpperCase() || "XW";
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Preferred format")
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			.setDesc("Preferred release format (Digital Media, CD, Vinyl, Cassette, etc.)")
+			.addDropdown((dropdown) => {
+				// eslint-disable-next-line obsidianmd/ui/sentence-case
+				dropdown.addOption("Digital Media", "Digital Media");
+				dropdown.addOption("CD", "CD");
+				dropdown.addOption("Vinyl", "Vinyl");
+				dropdown.addOption("Cassette", "Cassette");
+				dropdown.addOption("Other", "Other physical format");
+				dropdown.setValue(this.plugin.settings.preferredFormat);
+				dropdown.onChange(async (value) => {
+					this.plugin.settings.preferredFormat = value;
+					await this.plugin.saveSettings();
+				});
+			});
 
 		new Setting(containerEl)
 			.setName("New note creation")

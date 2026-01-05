@@ -37,3 +37,27 @@
     justify-content: flex-end;
     gap: 8px;
 }
+
+/* Preferences in modal */
+.musicbrainz-prefs-container {
+    margin-bottom: 1em;
+    display: flex;
+    gap: 16px;
+}
+
+.musicbrainz-pref-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    flex: 1;
+}
+
+.musicbrainz-pref-row label {
+    font-size: var(--font-ui-smaller);
+    color: var(--text-muted);
+}
+
+.musicbrainz-pref-input,
+.musicbrainz-pref-select {
+    width: 100%;
+}
