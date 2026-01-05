@@ -1,0 +1,24 @@
+.musicbrainz-lookup-mappings {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.musicbrainz-lookup-mapping {
+    background: var(--background-secondary);
+    border-radius: 8px;
+    padding: 4px 12px;
+}
+
+.musicbrainz-lookup-mapping .setting-item {
+    border-top: none;
+    padding: 8px 0;
+}
+
+.musicbrainz-lookup-mapping .setting-item-control {
+    gap: 12px;
+}
+
+.musicbrainz-lookup-mapping .setting-item-control input[type="text"] {
+    width: 150px;
+}

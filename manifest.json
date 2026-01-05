@@ -1,0 +1,10 @@
+{
+  "id": "musicbrainz-lookup",
+  "name": "MusicBrainz Lookup",
+  "version": "1.0.0",
+  "minAppVersion": "1.0.0",
+  "description": "Sync album metadata from MusicBrainz into your notes based on MBIDs",
+  "author": "Michael Charo",
+  "authorUrl": "https://github.com/mcharo",
+  "isDesktopOnly": false
+}

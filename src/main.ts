@@ -1,0 +1,789 @@
+import {
+	App,
+	Notice,
+	Plugin,
+	PluginSettingTab,
+	Setting,
+	TFile,
+	TFolder,
+	requestUrl,
+} from "obsidian";
+
+interface FieldMapping {
+	mbField: string;
+	noteProperty: string;
+	enabled: boolean;
+}
+
+interface MusicBrainzLookupSettings {
+	targetFolders: string[];
+	mbidProperty: string;
+	renameNotes: boolean;
+	fieldMappings: FieldMapping[];
+}
+
+const DEFAULT_SETTINGS: MusicBrainzLookupSettings = {
+	targetFolders: ["Albums"],
+	mbidProperty: "mbid",
+	renameNotes: false,
+	fieldMappings: [
+		{ mbField: "title", noteProperty: "title", enabled: true },
+		{ mbField: "artist", noteProperty: "artist", enabled: true },
+		{ mbField: "date", noteProperty: "release_date", enabled: true },
+		{ mbField: "country", noteProperty: "country", enabled: true },
+		{ mbField: "label", noteProperty: "label", enabled: true },
+		{ mbField: "catalog_number", noteProperty: "catalog_number", enabled: false },
+		{ mbField: "barcode", noteProperty: "barcode", enabled: false },
+		{ mbField: "status", noteProperty: "status", enabled: false },
+		{ mbField: "type", noteProperty: "type", enabled: true },
+		{ mbField: "format", noteProperty: "format", enabled: true },
+		{ mbField: "tracks", noteProperty: "tracks", enabled: true },
+		{ mbField: "track_count", noteProperty: "track_count", enabled: true },
+		{ mbField: "genres", noteProperty: "genres", enabled: true },
+		{ mbField: "mb_url", noteProperty: "mb_url", enabled: true },
+		{ mbField: "mb_release_group_url", noteProperty: "mb_release_group_url", enabled: false },
+	],
+};
+
+// MusicBrainz API response types
+interface MBArtistCredit {
+	name: string;
+	artist: {
+		id: string;
+		name: string;
+		"sort-name": string;
+	};
+	joinphrase?: string;
+}
+
+interface MBLabelInfo {
+	"catalog-number"?: string;
+	label?: {
+		id: string;
+		name: string;
+	};
+}
+
+interface MBTrack {
+	id: string;
+	number: string;
+	title: string;
+	length?: number;
+	position: number;
+}
+
+interface MBMedia {
+	position: number;
+	format?: string;
+	"track-count": number;
+	tracks?: MBTrack[];
+}
+
+interface MBReleaseGroup {
+	id: string;
+	title: string;
+	"primary-type"?: string;
+	"secondary-types"?: string[];
+}
+
+// Release group API response (includes embedded releases when requested)
+interface MBReleaseGroupResponse {
+	id: string;
+	title: string;
+	"primary-type"?: string;
+	"secondary-types"?: string[];
+	"artist-credit"?: MBArtistCredit[];
+	genres?: MBGenre[];
+	releases?: MBEmbeddedRelease[];
+	"first-release-date"?: string;
+	error?: string;
+}
+
+// Embedded release in release group response (limited fields)
+interface MBEmbeddedRelease {
+	id: string;
+	title: string;
+	date?: string;
+	country?: string;
+	status?: string;
+	packaging?: string;
+	barcode?: string;
+	"release-events"?: Array<{
+		date?: string;
+		area?: {
+			"iso-3166-1-codes"?: string[];
+		};
+	}>;
+}
+
+// Combined data from release group + release lookups
+interface MBCombinedData {
+	release: MBReleaseResponse;
+	releaseGroup?: MBReleaseGroupResponse;
+}
+
+interface MBGenre {
+	name: string;
+	count: number;
+}
+
+interface MBReleaseResponse {
+	id: string;
+	title: string;
+	date?: string;
+	country?: string;
+	barcode?: string;
+	status?: string;
+	packaging?: string;
+	"artist-credit"?: MBArtistCredit[];
+	"label-info"?: MBLabelInfo[];
+	media?: MBMedia[];
+	"release-group"?: MBReleaseGroup;
+	genres?: MBGenre[];
+	error?: string;
+}
+
+export default class MusicBrainzLookupPlugin extends Plugin {
+	settings: MusicBrainzLookupSettings = DEFAULT_SETTINGS;
+
+	async onload() {
+		await this.loadSettings();
+
+		this.addCommand({
+			id: "sync-all-albums",
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			name: "Sync all notes from MusicBrainz",
+			callback: () => this.syncAllAlbums(),
+		});
+
+		this.addCommand({
+			id: "sync-current-note",
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			name: "Sync current note from MusicBrainz",
+			callback: () => this.syncCurrentNote(),
+		});
+
+		this.addSettingTab(new MusicBrainzLookupSettingTab(this.app, this));
+	}
+
+	async loadSettings() {
+		const data = (await this.loadData()) as MusicBrainzLookupSettings & {
+			targetFolder?: string;
+		};
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
+
+		// Migrate old single targetFolder to targetFolders array
+		if (data?.targetFolder && !data?.targetFolders) {
+			this.settings.targetFolders = [data.targetFolder];
+		}
+
+		// Merge any new default field mappings that might have been added
+		const existingFields = new Set(
+			this.settings.fieldMappings.map((m) => m.mbField)
+		);
+		for (const defaultMapping of DEFAULT_SETTINGS.fieldMappings) {
+			if (!existingFields.has(defaultMapping.mbField)) {
+				this.settings.fieldMappings.push({ ...defaultMapping });
+			}
+		}
+	}
+
+	async saveSettings() {
+		await this.saveData(this.settings);
+	}
+
+	async syncCurrentNote() {
+		const activeFile = this.app.workspace.getActiveFile();
+		if (!activeFile) {
+			new Notice("No active file");
+			return;
+		}
+
+		if (activeFile.extension !== "md") {
+			new Notice("Active file is not a Markdown file");
+			return;
+		}
+
+		await this.syncNote(activeFile);
+	}
+
+	async syncAllAlbums() {
+		if (this.settings.targetFolders.length === 0) {
+			new Notice("Please configure at least one target folder in settings");
+			return;
+		}
+
+		const files: TFile[] = [];
+		const missingFolders: string[] = [];
+
+		for (const folderPath of this.settings.targetFolders) {
+			const folder = this.app.vault.getAbstractFileByPath(folderPath);
+			if (!folder || !(folder instanceof TFolder)) {
+				missingFolders.push(folderPath);
+				continue;
+			}
+			files.push(...this.getMarkdownFilesRecursively(folder));
+		}
+
+		if (missingFolders.length > 0) {
+			new Notice(`Folders not found: ${missingFolders.join(", ")}`);
+		}
+
+		if (files.length === 0) {
+			new Notice("No Markdown files found in target folders");
+			return;
+		}
+
+		new Notice(`Starting sync for ${files.length} files...`);
+
+		let synced = 0;
+		let skipped = 0;
+		let errors = 0;
+
+		for (const file of files) {
+			try {
+				const result = await this.syncNote(file, true);
+				if (result === "synced") synced++;
+				else if (result === "skipped") skipped++;
+				else errors++;
+			} catch (e) {
+				console.error(`Error syncing ${file.path}:`, e);
+				errors++;
+			}
+			// Rate limiting - MusicBrainz requires max 1 request per second
+			await this.sleep(1100);
+		}
+
+		new Notice(
+			`Sync complete: ${synced} synced, ${skipped} skipped, ${errors} errors`
+		);
+	}
+
+	getMarkdownFilesRecursively(folder: TFolder): TFile[] {
+		const files: TFile[] = [];
+		for (const child of folder.children) {
+			if (child instanceof TFile && child.extension === "md") {
+				files.push(child);
+			} else if (child instanceof TFolder) {
+				files.push(...this.getMarkdownFilesRecursively(child));
+			}
+		}
+		return files;
+	}
+
+	async syncNote(
+		file: TFile,
+		silent = false
+	): Promise<"synced" | "skipped" | "error"> {
+		const cache = this.app.metadataCache.getFileCache(file);
+		const frontmatter = cache?.frontmatter;
+
+		if (!frontmatter) {
+			if (!silent) new Notice(`No frontmatter found in ${file.name}`);
+			return "skipped";
+		}
+
+		const mbid = frontmatter[this.settings.mbidProperty] as string | undefined;
+		if (!mbid) {
+			if (!silent)
+				new Notice(
+					`No ${this.settings.mbidProperty} property found in ${file.name}`
+				);
+			return "skipped";
+		}
+
+		// Validate MBID format (UUID)
+		const uuidRegex =
+			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+		if (!uuidRegex.test(mbid)) {
+			if (!silent) new Notice(`Invalid MBID format in ${file.name}`);
+			return "error";
+		}
+
+		try {
+			const data = await this.fetchMusicBrainzData(mbid);
+			if (!data) {
+				// eslint-disable-next-line obsidianmd/ui/sentence-case
+				if (!silent) new Notice("Could not fetch data from MusicBrainz");
+				return "error";
+			}
+
+			await this.updateNoteFrontmatter(file, data);
+			
+			// Rename note if setting is enabled
+			if (this.settings.renameNotes) {
+				await this.renameNoteToArtistTitle(file, data);
+			}
+			
+			if (!silent) new Notice(`Synced: ${file.name}`);
+			return "synced";
+		} catch (e) {
+			console.error(`Error fetching MusicBrainz data for ${mbid}:`, e);
+			if (!silent) new Notice(`Error syncing ${file.name}`);
+			return "error";
+		}
+	}
+
+	private get userAgent(): string {
+		return "ObsidianMusicBrainzLookup/1.0.0 (https://github.com/mcharo/obsidian-musicbrainz-lookup)";
+	}
+
+	async fetchMusicBrainzData(mbid: string): Promise<MBCombinedData | null> {
+		// First, try to fetch as a release group (preferred for genre data)
+		const releaseGroupData = await this.fetchReleaseGroup(mbid);
+		if (releaseGroupData && !releaseGroupData.error && releaseGroupData.releases?.length) {
+			// Pick the best release from the embedded releases
+			const bestRelease = this.selectBestRelease(releaseGroupData.releases);
+			
+			// Fetch full release details
+			await this.sleep(1100); // Rate limit
+			const fullRelease = await this.fetchRelease(bestRelease.id);
+			if (!fullRelease || fullRelease.error) {
+				console.error(`Failed to fetch release details for ${bestRelease.id}`);
+				return null;
+			}
+
+			return {
+				release: fullRelease,
+				releaseGroup: releaseGroupData,
+			};
+		}
+
+		// If release group fetch failed, try as a direct release
+		if (releaseGroupData) {
+			// Release group fetch succeeded but had no releases - wait before next request
+			await this.sleep(1100);
+		}
+		console.debug(`Release group lookup failed for ${mbid}, trying as release...`);
+		
+		const releaseData = await this.fetchRelease(mbid);
+		if (!releaseData || releaseData.error) {
+			console.error(`Neither release group nor release found for ${mbid}`);
+			return null;
+		}
+
+		return {
+			release: releaseData,
+		};
+	}
+
+	async fetchReleaseGroup(mbid: string): Promise<MBReleaseGroupResponse | null> {
+		// Include releases so we can pick the best one, plus genres
+		const inc = "releases+genres+artist-credits";
+		const url = `https://musicbrainz.org/ws/2/release-group/${encodeURIComponent(mbid)}?fmt=json&inc=${inc}`;
+
+		try {
+			const response = await requestUrl({
+				url,
+				headers: {
+					"User-Agent": this.userAgent,
+					Accept: "application/json",
+				},
+			});
+			return response.json as MBReleaseGroupResponse;
+		} catch (e) {
+			console.debug("MusicBrainz release-group API request failed:", e);
+			return null;
+		}
+	}
+
+	async fetchRelease(mbid: string): Promise<MBReleaseResponse | null> {
+		const inc = "artist-credits+labels+recordings+release-groups+genres";
+		const url = `https://musicbrainz.org/ws/2/release/${encodeURIComponent(mbid)}?fmt=json&inc=${inc}`;
+
+		try {
+			const response = await requestUrl({
+				url,
+				headers: {
+					"User-Agent": this.userAgent,
+					Accept: "application/json",
+				},
+			});
+			return response.json as MBReleaseResponse;
+		} catch (e) {
+			console.error("MusicBrainz release API request failed:", e);
+			return null;
+		}
+	}
+
+	/**
+	 * Select the best release from a list, prioritizing:
+	 * 1. XW (Worldwide) or US area
+	 * 2. Official status
+	 * 3. Has a date
+	 */
+	selectBestRelease(releases: MBEmbeddedRelease[]): MBEmbeddedRelease {
+		const scored = releases.map((release) => {
+			let score = 0;
+
+			// Check country/area from release events
+			const areas: string[] = [];
+			for (const event of release["release-events"] || []) {
+				const codes = event.area?.["iso-3166-1-codes"] || [];
+				areas.push(...codes);
+			}
+			// Also check top-level country
+			if (release.country) {
+				areas.push(release.country);
+			}
+
+			// XW (Worldwide) is most preferred, then US
+			if (areas.includes("XW")) {
+				score += 50;
+			} else if (areas.includes("US")) {
+				score += 40;
+			}
+
+			// "None" packaging typically means digital
+			if (release.packaging === "None") {
+				score += 30;
+			}
+
+			// Official releases preferred
+			if (release.status === "Official") {
+				score += 10;
+			}
+
+			// Prefer releases with dates (more complete data)
+			if (release.date) {
+				score += 5;
+			}
+
+			return { release, score };
+		});
+
+		// Sort by score descending and return the best
+		scored.sort((a, b) => b.score - a.score);
+		
+		const best = scored[0];
+		if (best) {
+			console.debug(`Selected release: ${best.release.title} (${best.release.country ?? "no country"}, packaging: ${best.release.packaging ?? "unknown"}, score: ${best.score})`);
+			return best.release;
+		}
+		
+		// Fallback - should never happen since caller checks releases.length
+		return releases[0] as MBEmbeddedRelease;
+	}
+
+	async updateNoteFrontmatter(file: TFile, data: MBCombinedData) {
+		await this.app.fileManager.processFrontMatter(
+			file,
+			(frontmatter: Record<string, unknown>) => {
+				for (const mapping of this.settings.fieldMappings) {
+					if (!mapping.enabled) continue;
+
+					const value = this.extractField(mapping.mbField, data);
+					if (value !== undefined && value !== null && value !== "") {
+						frontmatter[mapping.noteProperty] = value;
+					}
+				}
+			}
+		);
+	}
+
+	/**
+	 * Rename the note to "Artist - Title" format
+	 */
+	async renameNoteToArtistTitle(file: TFile, data: MBCombinedData): Promise<void> {
+		const release = data.release;
+		const artistCredits = release["artist-credit"];
+		
+		if (!artistCredits?.length || !release.title) {
+			return;
+		}
+
+		// Build artist string using joinphrase (e.g., "Artist1 feat. Artist2")
+		let artistString = "";
+		for (const credit of artistCredits) {
+			artistString += credit.artist.name;
+			if (credit.joinphrase) {
+				artistString += credit.joinphrase;
+			}
+		}
+
+		const newBaseName = this.sanitizeFilename(`${artistString} - ${release.title}`);
+		const currentBaseName = file.basename;
+
+		// Skip if name is already correct
+		if (currentBaseName === newBaseName) {
+			return;
+		}
+
+		// Build new path
+		const newPath = file.parent 
+			? `${file.parent.path}/${newBaseName}.md`
+			: `${newBaseName}.md`;
+
+		try {
+			await this.app.fileManager.renameFile(file, newPath);
+			console.debug(`Renamed: "${currentBaseName}" → "${newBaseName}"`);
+		} catch (e) {
+			console.error("Failed to rename file:", e);
+		}
+	}
+
+	/**
+	 * Sanitize a string for use as a filename
+	 * Removes/replaces characters that are invalid on Windows, macOS, and Linux
+	 */
+	sanitizeFilename(name: string): string {
+		// Characters not allowed in filenames on various OSes: \ / : * ? " < > |
+		// Also remove control characters and leading/trailing whitespace
+		return name
+			.replace(/[\\/:*?"<>|]/g, "-")  // Replace invalid chars with dash
+			.replace(/\s+/g, " ")            // Normalize whitespace
+			.replace(/^\.+/, "")             // Remove leading dots
+			.replace(/\.+$/, "")             // Remove trailing dots
+			.replace(/-+/g, "-")             // Collapse multiple dashes
+			.trim()
+			.substring(0, 200);              // Limit length for filesystem safety
+	}
+
+	/**
+	 * Extract a field value from the MusicBrainz combined data
+	 */
+	extractField(
+		field: string,
+		data: MBCombinedData
+	): string | number | string[] | undefined {
+		const release = data.release;
+		const releaseGroup = data.releaseGroup;
+
+		switch (field) {
+			case "title":
+				return release.title;
+
+			case "artist":
+				if (!release["artist-credit"]?.length) return undefined;
+				// Return array of wiki-links for each artist
+				return release["artist-credit"].map((ac) => `[[${ac.artist.name}]]`);
+
+			case "date":
+				return release.date || undefined;
+
+			case "country":
+				return release.country || undefined;
+
+			case "barcode":
+				return release.barcode || undefined;
+
+			case "status":
+				return release.status || undefined;
+
+			case "type": {
+				// Prefer release group data if available
+				const rg = releaseGroup ?? release["release-group"];
+				if (!rg) return undefined;
+				const types: string[] = [];
+				if (rg["primary-type"]) types.push(rg["primary-type"]);
+				if (rg["secondary-types"]) types.push(...rg["secondary-types"]);
+				return types.length > 0 ? types.join(", ") : undefined;
+			}
+
+			case "label":
+				if (!release["label-info"]?.length) return undefined;
+				// Return array of wiki-links for labels
+				return release["label-info"]
+					.filter((li) => li.label?.name)
+					.map((li) => `[[${li.label!.name}]]`);
+
+			case "catalog_number": {
+				if (!release["label-info"]?.length) return undefined;
+				const catalogNumbers = release["label-info"]
+					.filter((li) => li["catalog-number"])
+					.map((li) => li["catalog-number"]!);
+				return catalogNumbers.length > 0 ? catalogNumbers.join(", ") : undefined;
+			}
+
+			case "format": {
+				if (!release.media?.length) return undefined;
+				const formats = [
+					...new Set(release.media.map((m) => m.format).filter(Boolean)),
+				];
+				return formats.length > 0 ? formats.join(", ") : undefined;
+			}
+
+			case "tracks": {
+				if (!release.media?.length) return undefined;
+				const tracks: string[] = [];
+				for (const medium of release.media) {
+					if (!medium.tracks) continue;
+					for (const track of medium.tracks) {
+						const duration = track.length
+							? ` (${this.formatDuration(track.length)})`
+							: "";
+						tracks.push(`${track.number}. ${track.title}${duration}`);
+					}
+				}
+				return tracks.length > 0 ? tracks : undefined;
+			}
+
+			case "track_count":
+				if (!release.media?.length) return undefined;
+				return release.media.reduce((sum, m) => sum + m["track-count"], 0);
+
+			case "genres": {
+				// Prefer genres from release group (more complete), fall back to release genres
+				const genres = releaseGroup?.genres ?? release.genres;
+				if (!genres?.length) return undefined;
+				// Return array of wiki-links for genres, sorted by count
+				return genres
+					.sort((a, b) => b.count - a.count)
+					.map((g) => `[[${g.name}]]`);
+			}
+
+			case "mb_url":
+				return `https://musicbrainz.org/release/${release.id}`;
+
+			case "mb_release_group_url": {
+				const rgId = releaseGroup?.id ?? release["release-group"]?.id;
+				if (!rgId) return undefined;
+				return `https://musicbrainz.org/release-group/${rgId}`;
+			}
+
+			default:
+				return undefined;
+		}
+	}
+
+	/**
+	 * Format milliseconds duration as mm:ss
+	 */
+	formatDuration(ms: number): string {
+		const totalSeconds = Math.floor(ms / 1000);
+		const minutes = Math.floor(totalSeconds / 60);
+		const seconds = totalSeconds % 60;
+		return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+	}
+
+	sleep(ms: number): Promise<void> {
+		return new Promise((resolve) => setTimeout(resolve, ms));
+	}
+}
+
+class MusicBrainzLookupSettingTab extends PluginSettingTab {
+	plugin: MusicBrainzLookupPlugin;
+
+	constructor(app: App, plugin: MusicBrainzLookupPlugin) {
+		super(app, plugin);
+		this.plugin = plugin;
+	}
+
+	display(): void {
+		const { containerEl } = this;
+		containerEl.empty();
+
+		containerEl.createEl("p", {
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			text: "Sync album metadata from MusicBrainz. No API key required.",
+			cls: "setting-item-description",
+		});
+
+		new Setting(containerEl)
+			.setName("Target folders")
+			.setDesc("Folders containing your album notes (one per line)")
+			.addTextArea((text) =>
+				text
+					// eslint-disable-next-line obsidianmd/ui/sentence-case
+					.setPlaceholder("Albums\nMusic")
+					.setValue(this.plugin.settings.targetFolders.join("\n"))
+					.onChange(async (value) => {
+						this.plugin.settings.targetFolders = value
+							.split("\n")
+							.map((f) => f.trim())
+							.filter((f) => f.length > 0);
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			.setName("MusicBrainz ID property")
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			.setDesc("The frontmatter property containing the MBID (release group or release)")
+			.addText((text) =>
+				text
+					// eslint-disable-next-line obsidianmd/ui/sentence-case
+					.setPlaceholder("mbid")
+					.setValue(this.plugin.settings.mbidProperty)
+					.onChange(async (value) => {
+						this.plugin.settings.mbidProperty = value || "mbid";
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Rename notes")
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			.setDesc("Rename notes to 'Artist - Title' format after syncing")
+			.addToggle((toggle) =>
+				toggle
+					.setValue(this.plugin.settings.renameNotes)
+					.onChange(async (value) => {
+						this.plugin.settings.renameNotes = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Field mappings")
+			.setDesc(
+				// eslint-disable-next-line obsidianmd/ui/sentence-case
+				"Configure which MusicBrainz fields to sync and their property names in your notes."
+			)
+			.setHeading();
+
+		const mappingsContainer = containerEl.createDiv({
+			cls: "musicbrainz-lookup-mappings",
+		});
+
+		for (const mapping of this.plugin.settings.fieldMappings) {
+			const mappingEl = mappingsContainer.createDiv({
+				cls: "musicbrainz-lookup-mapping",
+			});
+
+			new Setting(mappingEl)
+				.setName(this.getFieldDisplayName(mapping.mbField))
+				.setDesc(`Maps to property: ${mapping.noteProperty}`)
+				.addToggle((toggle) =>
+					toggle.setValue(mapping.enabled).onChange(async (value) => {
+						mapping.enabled = value;
+						await this.plugin.saveSettings();
+					})
+				)
+				.addText((text) =>
+					text
+						.setPlaceholder(mapping.mbField.toLowerCase())
+						.setValue(mapping.noteProperty)
+						.onChange(async (value) => {
+							mapping.noteProperty = value || mapping.mbField.toLowerCase();
+							await this.plugin.saveSettings();
+						})
+				);
+		}
+	}
+
+	/**
+	 * Get a human-readable display name for a field
+	 */
+	getFieldDisplayName(field: string): string {
+		const displayNames: Record<string, string> = {
+			title: "Title",
+			artist: "Artist(s)",
+			date: "Release date",
+			country: "Country",
+			label: "Label(s)",
+			catalog_number: "Catalog number",
+			barcode: "Barcode",
+			status: "Status",
+			type: "Release type",
+			format: "Format",
+			tracks: "Track list",
+			track_count: "Track count",
+			genres: "Genres",
+			mb_url: "MusicBrainz release URL",
+			mb_release_group_url: "MusicBrainz release group URL",
+		};
+		return displayNames[field] || field;
+	}
+}
