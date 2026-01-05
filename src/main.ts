@@ -220,18 +220,51 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 	}
 
 	promptForNewNote() {
-		new MBIDInputModal(this.app, (mbid) => {
-			void this.createNoteFromMBID(mbid);
+		new MBIDInputModal(this.app, (input) => {
+			void this.createNoteFromMBID(input);
 		}).open();
 	}
 
-	async createNoteFromMBID(mbid: string): Promise<void> {
-		// Validate MBID format
+	/**
+	 * Parse an MBID from either a raw UUID or a MusicBrainz URL
+	 * Supports release and release-group URLs
+	 * Returns the MBID or null if invalid
+	 */
+	parseMBID(input: string): string | null {
+		const trimmed = input.trim();
 		const uuidRegex =
 			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-		if (!uuidRegex.test(mbid)) {
+
+		console.debug("[MusicBrainz Lookup] Parsing input:", trimmed);
+
+		// Try to extract from URL first
+		// Examples:
+		//   https://musicbrainz.org/release-group/b6923fdb-2f07-49f0-9adc-3dc2275af0da/details
+		//   https://musicbrainz.org/release/9949992c-e8e3-4cc3-8623-6cc1d6920d32
+		const urlMatch = trimmed.match(
+			/musicbrainz\.org\/(?:release-group|release)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+		);
+		if (urlMatch?.[1]) {
+			console.debug("[MusicBrainz Lookup] Extracted from URL:", urlMatch[1]);
+			return urlMatch[1];
+		}
+
+		// Check if it's a valid MBID format directly
+		if (uuidRegex.test(trimmed)) {
+			console.debug("[MusicBrainz Lookup] Valid MBID:", trimmed);
+			return trimmed;
+		}
+
+		console.debug("[MusicBrainz Lookup] Failed to parse MBID from input");
+		return null;
+	}
+
+	async createNoteFromMBID(input: string): Promise<void> {
+		// Parse MBID from input (supports both IDs and URLs)
+		const mbid = this.parseMBID(input);
+		if (!mbid) {
 			// eslint-disable-next-line obsidianmd/ui/sentence-case
-			new Notice("Invalid MBID format");
+			new Notice("Invalid MBID or URL");
 			return;
 		}
 
@@ -847,7 +880,7 @@ class MBIDInputModal extends Modal {
 		
 		contentEl.createEl("p", {
 			// eslint-disable-next-line obsidianmd/ui/sentence-case
-			text: "Enter a MusicBrainz release group or release ID (MBID).",
+			text: "Enter an MBID or paste a MusicBrainz URL.",
 			cls: "setting-item-description",
 		});
 
@@ -855,7 +888,8 @@ class MBIDInputModal extends Modal {
 		
 		this.inputEl = inputContainer.createEl("input", {
 			type: "text",
-			placeholder: "e.g., 5bed2109-60ce-4c13-804a-fc04946ba7f7",
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			placeholder: "MBID or https://musicbrainz.org/release/...",
 			cls: "musicbrainz-mbid-input",
 		});
 
@@ -889,7 +923,7 @@ class MBIDInputModal extends Modal {
 			this.onSubmit(value);
 		} else {
 			// eslint-disable-next-line obsidianmd/ui/sentence-case
-			new Notice("Please enter an MBID");
+			new Notice("Please enter an MBID or URL");
 		}
 	}
 
