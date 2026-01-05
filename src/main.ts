@@ -1,5 +1,6 @@
 import {
 	App,
+	Modal,
 	Notice,
 	Plugin,
 	PluginSettingTab,
@@ -19,6 +20,8 @@ interface MusicBrainzLookupSettings {
 	targetFolders: string[];
 	mbidProperty: string;
 	renameNotes: boolean;
+	newNoteFolder: string;
+	templateFile: string;
 	fieldMappings: FieldMapping[];
 }
 
@@ -26,6 +29,8 @@ const DEFAULT_SETTINGS: MusicBrainzLookupSettings = {
 	targetFolders: ["Albums"],
 	mbidProperty: "mbid",
 	renameNotes: false,
+	newNoteFolder: "Albums",
+	templateFile: "",
 	fieldMappings: [
 		{ mbField: "title", noteProperty: "title", enabled: true },
 		{ mbField: "artist", noteProperty: "artist", enabled: true },
@@ -163,6 +168,13 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 			callback: () => this.syncCurrentNote(),
 		});
 
+		this.addCommand({
+			id: "create-note-from-mbid",
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			name: "Create new note from MusicBrainz ID",
+			callback: () => this.promptForNewNote(),
+		});
+
 		this.addSettingTab(new MusicBrainzLookupSettingTab(this.app, this));
 	}
 
@@ -205,6 +217,107 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 		}
 
 		await this.syncNote(activeFile);
+	}
+
+	promptForNewNote() {
+		new MBIDInputModal(this.app, (mbid) => {
+			void this.createNoteFromMBID(mbid);
+		}).open();
+	}
+
+	async createNoteFromMBID(mbid: string): Promise<void> {
+		// Validate MBID format
+		const uuidRegex =
+			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+		if (!uuidRegex.test(mbid)) {
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			new Notice("Invalid MBID format");
+			return;
+		}
+
+		// Fetch data first to get title for filename
+		// eslint-disable-next-line obsidianmd/ui/sentence-case
+		new Notice("Fetching data from MusicBrainz...");
+		const data = await this.fetchMusicBrainzData(mbid);
+		if (!data) {
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			new Notice("Could not fetch data from MusicBrainz");
+			return;
+		}
+
+		// Build artist string for filename
+		const artistCredits = data.release["artist-credit"];
+		let artistString = "Unknown Artist";
+		if (artistCredits?.length) {
+			artistString = "";
+			for (const credit of artistCredits) {
+				artistString += credit.artist.name;
+				if (credit.joinphrase) {
+					artistString += credit.joinphrase;
+				}
+			}
+		}
+
+		const title = data.release.title || "Untitled";
+		const filename = this.sanitizeFilename(`${artistString} - ${title}`);
+
+		// Ensure folder exists
+		const folderPath = this.settings.newNoteFolder || "Albums";
+		let folder = this.app.vault.getAbstractFileByPath(folderPath);
+		if (!folder) {
+			try {
+				await this.app.vault.createFolder(folderPath);
+				folder = this.app.vault.getAbstractFileByPath(folderPath);
+			} catch (e) {
+				console.error("Failed to create folder:", e);
+				new Notice(`Failed to create folder: ${folderPath}`);
+				return;
+			}
+		}
+
+		// Check if file already exists
+		const filePath = `${folderPath}/${filename}.md`;
+		if (this.app.vault.getAbstractFileByPath(filePath)) {
+			new Notice(`Note already exists: ${filename}`);
+			return;
+		}
+
+		// Get template content if configured
+		let content = "";
+		if (this.settings.templateFile) {
+			const templateFile = this.app.vault.getAbstractFileByPath(
+				this.settings.templateFile
+			);
+			if (templateFile instanceof TFile) {
+				content = await this.app.vault.read(templateFile);
+			} else {
+				console.warn(`Template file not found: ${this.settings.templateFile}`);
+			}
+		}
+
+		// Ensure content has frontmatter with MBID
+		content = this.insertOrReplaceMBID(content, mbid);
+
+		// Create the note
+		try {
+			const file = await this.app.vault.create(filePath, content);
+			new Notice(`Created: ${filename}`);
+
+			// Open the new note
+			await this.app.workspace.getLeaf().openFile(file);
+
+			// Update frontmatter with all fields (we already have the data)
+			await this.updateNoteFrontmatter(file, data);
+
+			// Rename if setting is enabled (filename already has Artist - Title,
+			// but this ensures consistency with sync behavior)
+			if (this.settings.renameNotes) {
+				await this.renameNoteToArtistTitle(file, data);
+			}
+		} catch (e) {
+			console.error("Failed to create note:", e);
+			new Notice("Failed to create note");
+		}
 	}
 
 	async syncAllAlbums() {
@@ -540,6 +653,59 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 	}
 
 	/**
+	 * Insert or replace MBID in content frontmatter
+	 * - If no frontmatter, creates one with the MBID
+	 * - If frontmatter exists but no MBID property, adds it
+	 * - If MBID property exists (from template), replaces its value
+	 */
+	insertOrReplaceMBID(content: string, mbid: string): string {
+		const prop = this.settings.mbidProperty;
+		
+		// No frontmatter - create one
+		if (!content.startsWith("---")) {
+			return `---\n${prop}: ${mbid}\n---\n\n${content}`;
+		}
+
+		// Find the end of frontmatter
+		const endMatch = content.match(/^---\n([\s\S]*?)\n---/);
+		if (!endMatch?.[1]) {
+			// Malformed frontmatter, just prepend
+			return `---\n${prop}: ${mbid}\n---\n\n${content}`;
+		}
+
+		const frontmatterContent = endMatch[1];
+		
+		// Check if MBID property already exists in frontmatter
+		// Match: "mbid: value" or "mbid:" (empty) at start of line
+		const propRegex = new RegExp(`^${this.escapeRegex(prop)}:.*$`, "m");
+		
+		if (propRegex.test(frontmatterContent)) {
+			// Replace existing MBID value
+			const updatedFrontmatter = frontmatterContent.replace(
+				propRegex,
+				`${prop}: ${mbid}`
+			);
+			return content.replace(
+				/^---\n[\s\S]*?\n---/,
+				`---\n${updatedFrontmatter}\n---`
+			);
+		} else {
+			// Add MBID to beginning of frontmatter
+			return content.replace(
+				/^---\n/,
+				`---\n${prop}: ${mbid}\n`
+			);
+		}
+	}
+
+	/**
+	 * Escape special regex characters in a string
+	 */
+	escapeRegex(str: string): string {
+		return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	}
+
+	/**
 	 * Extract a field value from the MusicBrainz combined data
 	 */
 	extractField(
@@ -661,6 +827,78 @@ export default class MusicBrainzLookupPlugin extends Plugin {
 	}
 }
 
+/**
+ * Modal for inputting a MusicBrainz ID
+ */
+class MBIDInputModal extends Modal {
+	onSubmit: (mbid: string) => void;
+	inputEl: HTMLInputElement | null = null;
+
+	constructor(app: App, onSubmit: (mbid: string) => void) {
+		super(app);
+		this.onSubmit = onSubmit;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		
+		// eslint-disable-next-line obsidianmd/ui/sentence-case
+		contentEl.createEl("h3", { text: "Create note from MusicBrainz" });
+		
+		contentEl.createEl("p", {
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			text: "Enter a MusicBrainz release group or release ID (MBID).",
+			cls: "setting-item-description",
+		});
+
+		const inputContainer = contentEl.createDiv({ cls: "musicbrainz-mbid-input-container" });
+		
+		this.inputEl = inputContainer.createEl("input", {
+			type: "text",
+			placeholder: "e.g., 5bed2109-60ce-4c13-804a-fc04946ba7f7",
+			cls: "musicbrainz-mbid-input",
+		});
+
+		// Handle Enter key
+		this.inputEl.addEventListener("keydown", (e) => {
+			if (e.key === "Enter") {
+				e.preventDefault();
+				this.submit();
+			}
+		});
+
+		const buttonContainer = contentEl.createDiv({ cls: "musicbrainz-button-container" });
+
+		const cancelBtn = buttonContainer.createEl("button", { text: "Cancel" });
+		cancelBtn.addEventListener("click", () => this.close());
+
+		const submitBtn = buttonContainer.createEl("button", {
+			text: "Create note",
+			cls: "mod-cta",
+		});
+		submitBtn.addEventListener("click", () => this.submit());
+
+		// Focus input
+		this.inputEl.focus();
+	}
+
+	submit() {
+		const value = this.inputEl?.value.trim();
+		if (value) {
+			this.close();
+			this.onSubmit(value);
+		} else {
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			new Notice("Please enter an MBID");
+		}
+	}
+
+	onClose() {
+		const { contentEl } = this;
+		contentEl.empty();
+	}
+}
+
 class MusicBrainzLookupSettingTab extends PluginSettingTab {
 	plugin: MusicBrainzLookupPlugin;
 
@@ -721,6 +959,38 @@ class MusicBrainzLookupSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.renameNotes)
 					.onChange(async (value) => {
 						this.plugin.settings.renameNotes = value;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("New note creation")
+			// eslint-disable-next-line obsidianmd/ui/sentence-case
+			.setDesc("Settings for the 'Create new note from MusicBrainz ID' command")
+			.setHeading();
+
+		new Setting(containerEl)
+			.setName("New note folder")
+			.setDesc("Folder where new notes will be created")
+			.addText((text) =>
+				text
+					.setPlaceholder("Albums")
+					.setValue(this.plugin.settings.newNoteFolder)
+					.onChange(async (value) => {
+						this.plugin.settings.newNoteFolder = value || "Albums";
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName("Template file")
+			.setDesc("Optional template file path (leave empty for no template)")
+			.addText((text) =>
+				text
+					.setPlaceholder("Templates/Album.md")
+					.setValue(this.plugin.settings.templateFile)
+					.onChange(async (value) => {
+						this.plugin.settings.templateFile = value;
 						await this.plugin.saveSettings();
 					})
 			);

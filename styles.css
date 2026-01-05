@@ -22,3 +22,18 @@
 .musicbrainz-lookup-mapping .setting-item-control input[type="text"] {
     width: 150px;
 }
+
+/* MBID Input Modal */
+.musicbrainz-mbid-input-container {
+    margin-bottom: 1em;
+}
+
+.musicbrainz-mbid-input {
+    width: 100%;
+}
+
+.musicbrainz-button-container {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+}
